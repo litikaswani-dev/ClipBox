@@ -4,15 +4,15 @@ import { cva } from 'class-variance-authority';
 import { cn } from '@/lib/utils';
 
 const buttonVariants = cva(
-  'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-[12px] text-sm font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 cursor-pointer',
+  'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-[12px] text-sm font-medium transition-all duration-200 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98] cursor-pointer',
   {
     variants: {
       variant: {
-        default: 'bg-primary text-primary-foreground btn-glow hover:brightness-110 active:brightness-95',
-        outline: 'border border-border bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground',
+        default: 'btn-primary-surface text-primary-foreground hover:brightness-110 active:brightness-95',
+        outline: 'border border-border bg-secondary/70 text-foreground hover:bg-accent hover:border-[var(--border-strong)]',
         secondary: 'bg-secondary text-secondary-foreground hover:bg-accent',
         ghost: 'text-muted-foreground hover:bg-accent hover:text-foreground',
-        destructive: 'border border-border bg-transparent text-muted-foreground hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive',
+        destructive: 'border border-border bg-secondary/50 text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive',
       },
       size: {
         default: 'h-10 px-4',

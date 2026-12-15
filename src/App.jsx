@@ -1,10 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  CheckCircle2,
+  ClipboardPaste,
   Download,
+  ExternalLink,
   Film,
+  Folder,
   FolderOpen,
+  HardDrive,
   Inbox,
+  Lightbulb,
   Link2,
   ListMusic,
   Loader2,
@@ -14,6 +20,8 @@ import {
   RefreshCw,
   Sun,
   Trash2,
+  User,
+  X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -31,6 +39,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 const VIDEO_FORMATS = ['mp4', 'mkv', 'webm'];
 const AUDIO_FORMATS = ['mp3', 'm4a', 'wav', 'flac'];
 const AUDIO_QUALITIES = ['320', '256', '192', '128'];
+const SUPPORTED_PLATFORMS = ['YouTube', 'Instagram', 'TikTok', 'Dailymotion', 'Vimeo', 'X / Twitter'];
+const QUICK_PRESETS = [
+  { id: 'v-mp4', label: 'Video MP4', mode: 'video', format: 'mp4', quality: 'best' },
+  { id: 'v-mkv', label: 'Video MKV', mode: 'video', format: 'mkv', quality: 'best' },
+  { id: 'a-mp3', label: 'Audio MP3', mode: 'audio', format: 'mp3', quality: '192' },
+  { id: 'a-flac', label: 'Audio FLAC', mode: 'audio', format: 'flac', quality: '320' },
+];
 
 function formatDuration(sec) {
   if (!sec) return '';
@@ -53,6 +68,15 @@ function formatSize(bytes) {
   return `${i === 0 ? Math.round(n) : n.toFixed(1)} ${units[i]}`;
 }
 
+function fileExtension(name) {
+  const parts = name.split('.');
+  return parts.length > 1 ? parts.pop().toLowerCase() : '';
+}
+
+function isAudioFile(name) {
+  return AUDIO_FORMATS.includes(fileExtension(name));
+}
+
 export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('clipbox-theme') || 'dark');
   const [url, setUrl] = useState('');
@@ -66,6 +90,8 @@ export default function App() {
   const [jobs, setJobs] = useState([]);
   const [files, setFiles] = useState([]);
   const [queueError, setQueueError] = useState('');
+  const [thumbnails, setThumbnails] = useState({});
+  const [backendConnected, setBackendConnected] = useState(true);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -75,16 +101,25 @@ export default function App() {
   async function refreshFiles() {
     try {
       const res = await fetch('/api/files');
-      if (res.ok) setFiles((await res.json()).files || []);
+      if (res.ok) {
+        setFiles((await res.json()).files || []);
+        setBackendConnected(true);
+      } else {
+        setBackendConnected(false);
+      }
     } catch {
-      // Ignore transient polling failures
+      setBackendConnected(false);
     }
   }
 
   async function refreshQueue() {
     try {
       const res = await fetch('/api/queue');
-      if (!res.ok) return;
+      if (!res.ok) {
+        setBackendConnected(false);
+        return;
+      }
+      setBackendConnected(true);
       const next = (await res.json()).jobs || [];
       setJobs((prev) => {
         const hadActive = prev.some((j) => j.status === 'downloading' || j.status === 'merging');
@@ -93,7 +128,7 @@ export default function App() {
         return next;
       });
     } catch {
-      // Ignore transient polling failures
+      setBackendConnected(false);
     }
   }
 
@@ -121,6 +156,24 @@ export default function App() {
     }
   }
 
+  function applyQuickPreset(preset) {
+    setMode(preset.mode);
+    setFormat(preset.format);
+    setQuality(preset.quality);
+  }
+
+  async function handlePasteClipboard() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        setUrl(text.trim());
+        setError('');
+      }
+    } catch {
+      setError('Clipboard access blocked — press Ctrl+V to paste.');
+    }
+  }
+
   async function handleFetch(e) {
     e.preventDefault();
     const trimmed = url.trim();
@@ -141,6 +194,9 @@ export default function App() {
         setSelectedIds(data.entries.map((entry) => entry.id));
       } else {
         setSelectedIds([]);
+        if (data.thumbnail && data.url) {
+          setThumbnails((prev) => ({ ...prev, [data.url]: data.thumbnail }));
+        }
       }
       setMode('video');
       setFormat('mp4');
@@ -181,6 +237,9 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to queue download.');
+      if (!info.is_playlist && info.thumbnail) {
+        setThumbnails((prev) => ({ ...prev, [info.url]: info.thumbnail }));
+      }
       refreshQueue();
     } catch (err) {
       setQueueError(err.message);
@@ -206,170 +265,133 @@ export default function App() {
 
   const allSelected =
     info?.is_playlist && info.entries.length > 0 && selectedIds.length === info.entries.length;
+  const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
 
   return (
-    <div className="mx-auto flex min-h-screen w-full max-w-[960px] flex-col gap-6 px-4 py-8 sm:px-6">
-      {/* Header */}
-      <header className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-[12px] bg-primary text-primary-foreground btn-glow">
-            <Download className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight text-foreground">ClipBox</h1>
-            <p className="text-sm text-muted-foreground">
-              Save public videos and audio locally in one click.
-            </p>
-          </div>
-        </div>
-        <Button
-          variant="outline"
-          size="default"
-          onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-          aria-label="Toggle theme"
-        >
-          {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
-        </Button>
-      </header>
-
-      {/* URL Input */}
-      <Card>
-        <CardContent className="p-4">
-          <form className="flex flex-col gap-2 sm:flex-row" onSubmit={handleFetch}>
-            <div className="relative flex-1">
-              <Link2 className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                type="url"
-                className="pl-10"
-                placeholder="https://youtube.com/watch?v=... or playlist link"
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                required
-              />
+    <div className="flex min-h-screen flex-col">
+      <div className="mx-auto flex w-full max-w-[960px] flex-1 flex-col gap-6 px-4 py-8 sm:px-6 sm:py-10">
+        {/* Header */}
+        <header className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <div className="logo-squircle flex h-11 w-11 items-center justify-center rounded-[14px] text-white">
+              <Download className="h-5 w-5 stroke-[2.2]" />
             </div>
-            <Button type="submit" disabled={fetching} className="sm:w-32">
-              {fetching ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Fetching
-                </>
-              ) : (
-                'Fetch'
-              )}
-            </Button>
-          </form>
-          {error && (
-            <p className="mt-3 flex items-center gap-2 text-sm text-destructive">
-              <AlertCircle className="h-4 w-4 shrink-0" />
-              {error}
-            </p>
-          )}
-        </CardContent>
-      </Card>
+            <div>
+              <h1 className="font-display text-2xl font-bold tracking-[-0.03em] text-foreground">
+                ClipBox
+              </h1>
+              <p className="text-sm text-muted-foreground">
+                Local video and audio downloader powered by yt-dlp
+              </p>
+            </div>
+          </div>
 
-      {/* Hero Preview Card */}
-      {info && (
-        <Card className="overflow-hidden">
-          <CardContent className="flex flex-col gap-6 p-6">
-            {info.is_playlist ? (
-              <div className="flex flex-col gap-4">
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-secondary text-primary">
-                      <ListMusic className="h-5 w-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <h2 className="truncate text-xl font-semibold tracking-tight text-foreground">
-                        {info.title}
-                      </h2>
-                      <p className="text-sm text-muted-foreground">
-                        Playlist &bull; {info.entry_count} items
-                      </p>
-                    </div>
-                  </div>
-                  <Button
+          <Button
+            variant="outline"
+            size="default"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            aria-label="Toggle theme"
+            className="rounded-full px-4"
+          >
+            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
+          </Button>
+        </header>
+
+        {/* Upgraded URL Input + Quick-Select Format/Quality Bar */}
+        <Card>
+          <CardContent className="flex flex-col gap-3 p-4">
+            <form className="flex flex-col gap-2 sm:flex-row sm:items-center" onSubmit={handleFetch}>
+              <div className="relative flex flex-1 items-center">
+                <Link2 className="pointer-events-none absolute left-3.5 h-4 w-4 text-muted-foreground" />
+                <Input
+                  type="url"
+                  className="h-10 rounded-[12px] bg-secondary pl-10 pr-28 text-sm focus-visible:ring-1"
+                  placeholder="Paste a video or playlist link…"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  required
+                />
+                <div className="absolute right-1.5 flex items-center gap-1">
+                  {url && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUrl('');
+                        setError('');
+                      }}
+                      aria-label="Clear link"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <button
                     type="button"
-                    variant="outline"
-                    onClick={() =>
-                      setSelectedIds(allSelected ? [] : info.entries.map((entry) => entry.id))
-                    }
+                    onClick={handlePasteClipboard}
+                    aria-label="Paste link from clipboard"
+                    className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-border bg-card px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-[var(--border-strong)] hover:text-foreground cursor-pointer"
                   >
-                    {allSelected ? 'Deselect All' : 'Select All'}
-                  </Button>
+                    <ClipboardPaste className="h-3.5 w-3.5" />
+                    <span>Paste</span>
+                  </button>
                 </div>
-
-                <ul className="max-h-60 divide-y divide-border overflow-y-auto rounded-[12px] border border-border bg-secondary/60">
-                  {info.entries.map((entry) => (
-                    <li key={entry.id}>
-                      <label className="grid cursor-pointer grid-cols-[auto_1fr_auto] items-center gap-3 px-4 py-2.5 text-sm transition-colors hover:bg-accent/50">
-                        <input
-                          type="checkbox"
-                          className="h-4 w-4 accent-primary"
-                          checked={selectedIds.includes(entry.id)}
-                          onChange={() => toggleEntry(entry.id)}
-                        />
-                        <span className="truncate text-foreground">{entry.title}</span>
-                        <span className="text-xs text-muted-foreground tabular-nums">
-                          {formatDuration(entry.duration)}
-                        </span>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
               </div>
-            ) : (
-              <div className="flex flex-col gap-6 sm:flex-row sm:items-center">
-                {info.thumbnail ? (
-                  <img
-                    src={info.thumbnail}
-                    alt=""
-                    className="aspect-video w-full shrink-0 rounded-[12px] border border-border bg-secondary object-cover sm:w-60"
-                  />
+
+              <Button type="submit" disabled={fetching} className="h-10 px-6 sm:w-28">
+                {fetching ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Fetching
+                  </>
                 ) : (
-                  <div className="flex aspect-video w-full shrink-0 items-center justify-center rounded-[12px] border border-border bg-secondary text-muted-foreground sm:w-60">
-                    <Film className="h-8 w-8" />
-                  </div>
+                  'Fetch'
                 )}
-                <div className="flex min-w-0 flex-1 flex-col gap-2">
-                  <h2 className="text-2xl font-semibold leading-tight tracking-tight text-foreground">
-                    {info.title}
-                  </h2>
-                  <p className="text-sm text-muted-foreground">
-                    {[info.uploader, formatDuration(info.duration)].filter(Boolean).join(' • ')}
-                  </p>
-                </div>
-              </div>
-            )}
+              </Button>
+            </form>
 
-            {/* Format / Quality / Queue Controls */}
-            <div className="flex flex-wrap items-center gap-3 border-t border-border pt-6">
-              <Tabs value={mode} onValueChange={handleModeChange}>
-                <TabsList aria-label="Download mode">
-                  <TabsTrigger value="video">
-                    <Film className="h-4 w-4" />
-                    Video
-                  </TabsTrigger>
-                  <TabsTrigger value="audio">
-                    <Music className="h-4 w-4" />
-                    Audio
-                  </TabsTrigger>
-                </TabsList>
-              </Tabs>
+            {/* Quick-select format / quality bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {QUICK_PRESETS.map((preset) => {
+                  const active = mode === preset.mode && format === preset.format;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyQuickPreset(preset)}
+                      className={`inline-flex h-8 items-center gap-1.5 rounded-[8px] border px-3 text-xs font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'border-primary/60 bg-primary/15 text-primary'
+                          : 'border-border bg-secondary/70 text-muted-foreground hover:bg-accent hover:text-foreground'
+                      }`}
+                    >
+                      {preset.mode === 'audio' ? (
+                        <Music className="h-3.5 w-3.5" />
+                      ) : (
+                        <Film className="h-3.5 w-3.5" />
+                      )}
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
 
               <Select value={quality} onValueChange={setQuality}>
-                <SelectTrigger aria-label="Quality" className="w-[168px]">
+                <SelectTrigger aria-label="Quick quality" className="h-8 min-w-[144px] rounded-[8px] px-3 text-xs">
                   <SelectValue placeholder="Quality" />
                 </SelectTrigger>
                 <SelectContent>
                   {mode === 'video' ? (
                     <>
                       <SelectItem value="best">Best available</SelectItem>
-                      {(info.resolutions || []).map((h) => (
-                        <SelectItem key={h} value={String(h)}>
-                          {h}p
-                        </SelectItem>
-                      ))}
+                      {(info?.resolutions?.length ? info.resolutions : [2160, 1440, 1080, 720, 480]).map(
+                        (h) => (
+                          <SelectItem key={h} value={String(h)}>
+                            {h}p
+                          </SelectItem>
+                        )
+                      )}
                     </>
                   ) : (
                     AUDIO_QUALITIES.map((q) => (
@@ -380,187 +402,457 @@ export default function App() {
                   )}
                 </SelectContent>
               </Select>
-
-              <Select value={format} onValueChange={setFormat}>
-                <SelectTrigger aria-label="Format" className="w-[120px]">
-                  <SelectValue placeholder="Format" />
-                </SelectTrigger>
-                <SelectContent>
-                  {(mode === 'video' ? VIDEO_FORMATS : AUDIO_FORMATS).map((f) => (
-                    <SelectItem key={f} value={f}>
-                      {f.toUpperCase()}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-
-              <Button type="button" onClick={handleAddToQueue} className="sm:ml-auto">
-                <Plus className="h-4 w-4" />
-                {info.is_playlist ? `Add ${selectedIds.length} to Queue` : 'Add to Queue'}
-              </Button>
             </div>
 
-            {queueError && (
-              <p className="flex items-center gap-2 text-sm text-destructive">
+            {error && (
+              <p className="flex items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm text-destructive">
                 <AlertCircle className="h-4 w-4 shrink-0" />
-                {queueError}
+                {error}
               </p>
             )}
           </CardContent>
         </Card>
-      )}
 
-      {/* Merged Queue & Downloads Tabs */}
-      <Card>
-        <CardContent className="p-6">
-          <Tabs defaultValue="queue">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <TabsList>
-                <TabsTrigger value="queue">
-                  Queue
-                  <span className="rounded-md bg-background/40 px-1.5 py-0.5 text-xs tabular-nums">
-                    {jobs.length}
-                  </span>
-                </TabsTrigger>
-                <TabsTrigger value="downloads">
-                  Downloads
-                  <span className="rounded-md bg-background/40 px-1.5 py-0.5 text-xs tabular-nums">
-                    {files.length}
-                  </span>
-                </TabsTrigger>
-              </TabsList>
+        {/* Hero Preview Card */}
+        {info && (
+          <Card className="animate-gentle-in overflow-hidden">
+            <CardContent className="flex flex-col gap-6 p-6">
+              {info.is_playlist ? (
+                <div className="flex flex-col gap-4">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex min-w-0 items-center gap-3.5">
+                      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[12px] border border-border bg-secondary text-primary">
+                        <ListMusic className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="truncate font-display text-xl font-bold tracking-[-0.02em] text-foreground">
+                          {info.title}
+                        </h2>
+                        <p className="text-sm text-muted-foreground tabular-nums">
+                          Playlist &bull; {info.entry_count} items &bull; {selectedIds.length} selected
+                        </p>
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() =>
+                        setSelectedIds(allSelected ? [] : info.entries.map((entry) => entry.id))
+                      }
+                    >
+                      {allSelected ? 'Deselect All' : 'Select All'}
+                    </Button>
+                  </div>
 
-              <div className="flex items-center gap-2">
-                {jobs.some((j) => j.status === 'done' || j.status === 'error') && (
-                  <Button variant="outline" onClick={handleClearFinished}>
-                    Clear Finished
-                  </Button>
-                )}
-                <Button variant="outline" onClick={refreshFiles}>
-                  <RefreshCw className="h-4 w-4" />
-                  Refresh
-                </Button>
-                <Button variant="outline" onClick={handleOpenFolder}>
-                  <FolderOpen className="h-4 w-4" />
-                  Open Folder
+                  <ul className="max-h-64 divide-y divide-border overflow-y-auto rounded-[12px] border border-border bg-secondary/50">
+                    {info.entries.map((entry) => (
+                      <li key={entry.id}>
+                        <label className="grid cursor-pointer grid-cols-[auto_1fr_auto] items-center gap-3 px-4 py-2.5 text-sm transition-colors hover:bg-accent/50">
+                          <input
+                            type="checkbox"
+                            className="h-4 w-4 rounded accent-primary"
+                            checked={selectedIds.includes(entry.id)}
+                            onChange={() => toggleEntry(entry.id)}
+                          />
+                          <span className="truncate text-foreground">{entry.title}</span>
+                          <span className="text-xs text-muted-foreground tabular-nums">
+                            {formatDuration(entry.duration)}
+                          </span>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-6 sm:flex-row sm:items-center">
+                  <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-[12px] border border-border bg-secondary shadow-lg sm:w-[248px]">
+                    {info.thumbnail ? (
+                      <img src={info.thumbnail} alt="" className="h-full w-full object-cover" />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-muted-foreground">
+                        <Film className="h-9 w-9" />
+                      </div>
+                    )}
+                    {info.duration && (
+                      <span className="absolute bottom-2 right-2 rounded-[6px] bg-black/75 px-2 py-0.5 text-xs font-medium text-white backdrop-blur-md tabular-nums">
+                        {formatDuration(info.duration)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex min-w-0 flex-1 flex-col gap-3">
+                    <h2 className="font-display text-2xl font-bold leading-snug tracking-[-0.025em] text-foreground text-balance">
+                      {info.title}
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                      {info.uploader && (
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-secondary px-3 py-1 font-medium text-foreground/90">
+                          <User className="h-3.5 w-3.5 text-muted-foreground" />
+                          {info.uploader}
+                        </span>
+                      )}
+                      {info.resolutions?.length > 0 && (
+                        <span className="rounded-full border border-border bg-secondary px-3 py-1 font-medium tabular-nums">
+                          Up to {info.resolutions[0]}p
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Format / Quality / Queue Controls */}
+              <div className="flex flex-wrap items-center gap-3 border-t border-border pt-5">
+                <Tabs value={mode} onValueChange={handleModeChange}>
+                  <TabsList aria-label="Download mode">
+                    <TabsTrigger value="video">
+                      <Film className="h-4 w-4" />
+                      Video
+                    </TabsTrigger>
+                    <TabsTrigger value="audio">
+                      <Music className="h-4 w-4" />
+                      Audio
+                    </TabsTrigger>
+                  </TabsList>
+                </Tabs>
+
+                <Select value={quality} onValueChange={setQuality}>
+                  <SelectTrigger aria-label="Quality" className="w-[164px]">
+                    <SelectValue placeholder="Quality" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {mode === 'video' ? (
+                      <>
+                        <SelectItem value="best">Best available</SelectItem>
+                        {(info.resolutions || []).map((h) => (
+                          <SelectItem key={h} value={String(h)}>
+                            {h}p
+                          </SelectItem>
+                        ))}
+                      </>
+                    ) : (
+                      AUDIO_QUALITIES.map((q) => (
+                        <SelectItem key={q} value={q}>
+                          {q} kbps
+                        </SelectItem>
+                      ))
+                    )}
+                  </SelectContent>
+                </Select>
+
+                <Select value={format} onValueChange={setFormat}>
+                  <SelectTrigger aria-label="Format" className="w-[116px]">
+                    <SelectValue placeholder="Format" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(mode === 'video' ? VIDEO_FORMATS : AUDIO_FORMATS).map((f) => (
+                      <SelectItem key={f} value={f}>
+                        {f.toUpperCase()}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+
+                <Button type="button" onClick={handleAddToQueue} className="px-5 sm:ml-auto">
+                  <Plus className="h-4 w-4" />
+                  {info.is_playlist ? `Add ${selectedIds.length} to Queue` : 'Add to Queue'}
                 </Button>
               </div>
-            </div>
 
-            <TabsContent value="queue">
-              {jobs.length === 0 ? (
-                <div className="flex flex-col items-center justify-center gap-3 rounded-[12px] border border-dashed border-border py-12 text-center">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-[12px] bg-secondary text-muted-foreground">
-                    <Inbox className="h-6 w-6" />
-                  </div>
-                  <p className="text-sm text-muted-foreground">
-                    No downloads queued yet — paste a link above to get started.
-                  </p>
+              {queueError && (
+                <p className="flex items-center gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  {queueError}
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        )}
+
+        {/* Merged Queue & Downloads Tabs */}
+        <Card>
+          <CardContent className="p-6">
+            <Tabs defaultValue="queue">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <TabsList>
+                  <TabsTrigger value="queue">
+                    {hasActiveJobs && (
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-current" />
+                    )}
+                    Queue
+                    <span className="rounded-md bg-black/20 px-1.5 py-0.5 text-xs tabular-nums">
+                      {jobs.length}
+                    </span>
+                  </TabsTrigger>
+                  <TabsTrigger value="downloads">
+                    Downloads
+                    <span className="rounded-md bg-black/20 px-1.5 py-0.5 text-xs tabular-nums">
+                      {files.length}
+                    </span>
+                  </TabsTrigger>
+                </TabsList>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {jobs.some((j) => j.status === 'done' || j.status === 'error') && (
+                    <Button variant="outline" onClick={handleClearFinished}>
+                      Clear Finished
+                    </Button>
+                  )}
+                  <Button variant="outline" onClick={refreshFiles}>
+                    <RefreshCw className="h-4 w-4" />
+                    Refresh
+                  </Button>
+                  <Button variant="outline" onClick={handleOpenFolder}>
+                    <FolderOpen className="h-4 w-4" />
+                    Open Folder
+                  </Button>
                 </div>
-              ) : (
-                <ul className="flex flex-col gap-3">
-                  {jobs.map((job) => (
-                    <li
-                      key={job.id}
-                      className="flex flex-col gap-3 rounded-[12px] border border-border bg-secondary/50 p-4"
-                    >
-                      <div className="flex items-center justify-between gap-4">
-                        <span className="truncate font-medium text-foreground">{job.title}</span>
-                        <span className="shrink-0 rounded-[8px] border border-border bg-card px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                          {job.mode === 'audio'
-                            ? `${job.quality}k`
-                            : job.quality === 'best'
-                              ? 'Best'
-                              : `${job.quality}p`}{' '}
-                          {job.format.toUpperCase()}
-                        </span>
-                      </div>
+              </div>
 
-                      <Progress
-                        value={job.status === 'error' ? 100 : job.percent || 0}
-                        indicatorClassName={
-                          job.status === 'done'
-                            ? 'bg-success'
-                            : job.status === 'error'
-                              ? 'bg-destructive'
-                              : 'bg-primary'
-                        }
-                      />
-
-                      <div className="flex items-center justify-between gap-4 text-xs text-muted-foreground">
+              <TabsContent value="queue">
+                {jobs.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-5 rounded-[14px] border border-dashed border-border bg-secondary/25 px-6 py-12 text-center">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-[12px] border border-border bg-secondary text-primary">
+                      <Inbox className="h-6 w-6" />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <h3 className="font-display text-base font-semibold text-foreground">
+                        Ready for your first download
+                      </h3>
+                      <p className="text-sm text-muted-foreground">
+                        Paste a public link above to inspect available qualities and add it to the queue.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap justify-center gap-1.5">
+                      {SUPPORTED_PLATFORMS.map((site) => (
                         <span
-                          className={`font-medium capitalize ${
-                            job.status === 'done'
-                              ? 'text-success'
-                              : job.status === 'error'
-                                ? 'text-destructive'
-                                : 'text-foreground'
-                          }`}
+                          key={site}
+                          className="rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground"
                         >
-                          {job.status}
+                          {site}
                         </span>
-                        <span className="truncate tabular-nums">
-                          {job.status === 'downloading' &&
-                            [
-                              `${job.percent}%`,
-                              job.speed,
-                              job.eta ? `ETA ${job.eta}` : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' • ')}
-                          {job.status === 'done' && job.filename}
-                          {job.status === 'error' && job.error}
-                        </span>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </TabsContent>
-
-            <TabsContent value="downloads">
-              {files.length === 0 ? (
-                <div className="flex flex-col items-center justify-center gap-3 rounded-[12px] border border-dashed border-border py-12 text-center">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-[12px] bg-secondary text-muted-foreground">
-                    <FolderOpen className="h-6 w-6" />
+                      ))}
+                    </div>
+                    <p className="inline-flex items-center gap-1.5 rounded-[10px] border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground">
+                      <Lightbulb className="h-3.5 w-3.5 text-warning" />
+                      Tip: Playlist URLs let you pick individual videos before queueing.
+                    </p>
                   </div>
-                  <p className="text-sm text-muted-foreground">
-                    Your downloads folder is empty.
-                  </p>
-                </div>
-              ) : (
-                <ul className="flex flex-col gap-2">
-                  {files.map((file) => (
-                    <li
-                      key={file.name}
-                      className="flex items-center justify-between gap-4 rounded-[12px] border border-border bg-secondary/50 px-4 py-2.5"
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        <Film className="h-4 w-4 shrink-0 text-muted-foreground" />
-                        <span className="truncate text-sm font-medium text-foreground">
-                          {file.name}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-4">
-                        <span className="text-xs text-muted-foreground tabular-nums">
-                          {formatSize(file.size)}
-                        </span>
-                        <Button
-                          variant="destructive"
-                          onClick={() => handleDeleteFile(file.name)}
+                ) : (
+                  <ul className="flex flex-col gap-3">
+                    {jobs.map((job) => {
+                      const thumb = thumbnails[job.url];
+                      const qualityLabel =
+                        job.mode === 'audio'
+                          ? `${job.quality}k`
+                          : job.quality === 'best'
+                            ? 'Best'
+                            : `${job.quality}p`;
+
+                      return (
+                        <li
+                          key={job.id}
+                          className="flex flex-col gap-3 rounded-[14px] border border-border bg-secondary/50 p-4 transition-colors hover:border-[var(--border-strong)] sm:flex-row sm:items-center"
                         >
-                          <Trash2 className="h-4 w-4" />
-                          Delete
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </TabsContent>
-          </Tabs>
-        </CardContent>
-      </Card>
+                          {/* Thumbnail preview */}
+                          <div className="relative flex aspect-video w-28 shrink-0 items-center justify-center overflow-hidden rounded-[10px] border border-border bg-card text-muted-foreground">
+                            {thumb ? (
+                              <img src={thumb} alt="" className="h-full w-full object-cover" />
+                            ) : job.mode === 'audio' ? (
+                              <Music className="h-5 w-5 text-primary" />
+                            ) : (
+                              <Film className="h-5 w-5 text-primary" />
+                            )}
+                          </div>
+
+                          <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex min-w-0 items-center gap-2">
+                                {job.status === 'done' && (
+                                  <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
+                                )}
+                                {job.status === 'error' && (
+                                  <AlertCircle className="h-4 w-4 shrink-0 text-destructive" />
+                                )}
+                                <span className="truncate font-medium text-foreground">
+                                  {job.title}
+                                </span>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-2">
+                                <span className="rounded-[7px] border border-border bg-card px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
+                                  {qualityLabel} {job.format.toUpperCase()}
+                                </span>
+                                {job.status === 'done' && (
+                                  <button
+                                    type="button"
+                                    onClick={handleOpenFolder}
+                                    aria-label="Open file location"
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] border border-border bg-card text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary cursor-pointer"
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <Progress
+                              value={job.status === 'error' ? 100 : job.percent || 0}
+                              indicatorClassName={
+                                job.status === 'done'
+                                  ? 'bg-success'
+                                  : job.status === 'merging'
+                                    ? 'bg-warning'
+                                    : job.status === 'error'
+                                      ? 'bg-destructive'
+                                      : 'bg-primary'
+                              }
+                            />
+
+                            <div className="flex items-center justify-between gap-4 text-xs text-muted-foreground">
+                              <span
+                                className={`font-medium capitalize ${
+                                  job.status === 'done'
+                                    ? 'text-success'
+                                    : job.status === 'merging'
+                                      ? 'text-warning'
+                                      : job.status === 'error'
+                                        ? 'text-destructive'
+                                        : 'text-foreground'
+                                }`}
+                              >
+                                {job.status}
+                              </span>
+                              <span className="truncate tabular-nums">
+                                {job.status === 'downloading' &&
+                                  [`${job.percent}%`, job.speed, job.eta ? `ETA ${job.eta}` : '']
+                                    .filter(Boolean)
+                                    .join(' • ')}
+                                {job.status === 'merging' && 'Combining streams with ffmpeg…'}
+                                {job.status === 'done' && job.filename}
+                                {job.status === 'error' && job.error}
+                              </span>
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </TabsContent>
+
+              <TabsContent value="downloads">
+                {files.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-4 rounded-[14px] border border-dashed border-border bg-secondary/25 px-6 py-12 text-center">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-[12px] border border-border bg-secondary text-muted-foreground">
+                      <FolderOpen className="h-6 w-6" />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <h3 className="font-display text-base font-semibold text-foreground">
+                        No saved files yet
+                      </h3>
+                      <p className="text-sm text-muted-foreground">
+                        Finished videos and audio tracks will appear here automatically.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <HardDrive className="h-3.5 w-3.5" />
+                      <span className="tabular-nums">
+                        {files.length} {files.length === 1 ? 'file' : 'files'} &bull;{' '}
+                        {formatSize(totalBytes)} total
+                      </span>
+                    </div>
+                    <ul className="flex flex-col gap-2">
+                      {files.map((file) => {
+                        const ext = fileExtension(file.name);
+                        const audio = isAudioFile(file.name);
+                        return (
+                          <li
+                            key={file.name}
+                            className="flex items-center justify-between gap-4 rounded-[12px] border border-border bg-secondary/50 px-4 py-2.5 transition-colors hover:border-[var(--border-strong)] hover:bg-accent/40"
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] border border-border bg-card text-primary">
+                                {audio ? (
+                                  <Music className="h-4 w-4" />
+                                ) : (
+                                  <Film className="h-4 w-4" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="truncate text-sm font-medium text-foreground">
+                                  {file.name}
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                                  {ext && (
+                                    <span className="rounded bg-card px-1.5 py-0.5 text-[11px] font-medium uppercase">
+                                      {ext}
+                                    </span>
+                                  )}
+                                  <span>{formatSize(file.size)}</span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                              <Button
+                                variant="outline"
+                                onClick={handleOpenFolder}
+                                aria-label="Open downloads folder"
+                              >
+                                <ExternalLink className="h-4 w-4" />
+                                <span className="hidden sm:inline">Open</span>
+                              </Button>
+                              <Button
+                                variant="destructive"
+                                onClick={() => handleDeleteFile(file.name)}
+                              >
+                                <Trash2 className="h-4 w-4" />
+                                <span className="hidden sm:inline">Delete</span>
+                              </Button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+              </TabsContent>
+            </Tabs>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Compact bottom status bar */}
+      <footer className="border-t border-border bg-card/85 backdrop-blur-md">
+        <div className="mx-auto flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs text-muted-foreground sm:px-6">
+          <button
+            type="button"
+            onClick={handleOpenFolder}
+            className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground cursor-pointer"
+          >
+            <Folder className="h-3.5 w-3.5 text-primary" />
+            <span>Save directory:</span>
+            <span className="font-medium text-foreground">clipbox/downloads</span>
+          </button>
+
+          <div className="inline-flex items-center gap-2">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                backendConnected ? 'bg-success' : 'bg-destructive'
+              }`}
+            />
+            <span>
+              Python backend:{' '}
+              <span className={backendConnected ? 'font-medium text-success' : 'font-medium text-destructive'}>
+                {backendConnected ? 'Connected (127.0.0.1)' : 'Disconnected'}
+              </span>
+            </span>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }

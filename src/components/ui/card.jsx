@@ -4,7 +4,10 @@ import { cn } from '@/lib/utils';
 const Card = React.forwardRef(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn('rounded-[12px] border border-border bg-card text-card-foreground', className)}
+    className={cn(
+      'apple-surface rounded-[18px] border border-border text-card-foreground transition-colors',
+      className
+    )}
     {...props}
   />
 ));
@@ -16,7 +19,11 @@ const CardHeader = React.forwardRef(({ className, ...props }, ref) => (
 CardHeader.displayName = 'CardHeader';
 
 const CardTitle = React.forwardRef(({ className, ...props }, ref) => (
-  <h2 ref={ref} className={cn('text-lg font-semibold leading-snug tracking-tight text-foreground', className)} {...props} />
+  <h2
+    ref={ref}
+    className={cn('font-display text-lg font-semibold leading-snug tracking-tight text-foreground', className)}
+    {...props}
+  />
 ));
 CardTitle.displayName = 'CardTitle';
 
