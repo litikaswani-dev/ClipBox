@@ -1,0 +1,46 @@
+# Downloads folder contents
+downloads/*
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Video formats
+*.mp4
+*.mkv
+*.webm
+*.avi
+*.mov
+*.flv
+*.wmv
+*.m4v
+*.mpg
+*.mpeg
+*.3gp
+*.ts
+
+# Audio formats
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.aac
+*.ogg
+*.opus
+*.wma
+
+# Partial / temporary download files
+*.part
+*.ytdl
+*.temp
+*.tmp
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
