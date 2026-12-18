@@ -28,7 +28,6 @@ env/
 *.mpg
 *.mpeg
 *.3gp
-*.ts
 
 # Audio formats
 *.mp3
