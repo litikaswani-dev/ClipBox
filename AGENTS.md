@@ -24,6 +24,7 @@ ClipBox is a simple, beginner-friendly local web app for downloading public vide
 - `start.bat` — Runs `.venv\Scripts\python.exe app.py` and opens the browser.
 - `requirements.txt` — Python dependencies (`yt-dlp`).
 - `downloads/` — Output folder for downloaded media only (git-ignored).
+- `data/` — Persistent download history (`history.json`, git-ignored).
 - `.venv/` — Local Python virtual environment (git-ignored).
 
 ## Safety & Conventions

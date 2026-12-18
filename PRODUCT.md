@@ -30,6 +30,7 @@ ClipBox lets users paste a public video or playlist URL, inspect actual availabl
 - Output formats: video (`MP4`, `MKV`, `WebM`) and audio (`MP3`, `M4A`, `WAV`, `FLAC`).
 - Sequential background download queue with live progress (percentage, speed, ETA, status).
 - Downloads management inside the UI (list files, sizes, refresh, open folder, delete with confirmation).
+- Persistent download history (`data/history.json`) recording completed and failed downloads with search, re-download/retry, locate, and manual clear.
 - Local-only binding (`127.0.0.1`), Windows-safe filenames with auto-rename on conflict (`Title (1).ext`), and strict path validation so deletes can never touch files outside `downloads/`.
 - Python backend stays on the standard library (`http.server`) plus `yt-dlp` and `ffmpeg`.
 - Keep the repository easy for beginners to clone, set up, and share.

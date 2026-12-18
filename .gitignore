@@ -2,8 +2,9 @@
 node_modules/
 dist/
 
-# Downloads folder contents
+# Downloads & persistent history data
 downloads/*
+data/
 
 # Python cache & virtual environments
 __pycache__/

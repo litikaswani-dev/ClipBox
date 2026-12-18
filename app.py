@@ -8,9 +8,11 @@ import mimetypes
 import os
 import queue
 import re
+import subprocess
 import threading
 import uuid
 import webbrowser
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -20,6 +22,8 @@ import yt_dlp
 ROOT_DIR = Path(__file__).resolve().parent
 DIST_DIR = ROOT_DIR / "dist"
 DOWNLOADS_DIR = ROOT_DIR / "downloads"
+DATA_DIR = ROOT_DIR / "data"
+HISTORY_FILE = DATA_DIR / "history.json"
 DOWNLOADS_DIR.mkdir(exist_ok=True)
 
 VIDEO_FORMATS = {"mp4", "mkv", "webm"}
@@ -32,6 +36,9 @@ INVALID_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 jobs: list[dict] = []
 jobs_lock = threading.Lock()
 work_queue: queue.Queue[str] = queue.Queue()
+
+history_entries: list[dict] = []
+history_lock = threading.Lock()
 
 
 def is_http_url(url: str) -> bool:
@@ -159,6 +166,56 @@ def get_job(job_id: str) -> dict | None:
     return None
 
 
+def remove_job(job_id: str) -> None:
+    with jobs_lock:
+        jobs[:] = [j for j in jobs if j["id"] != job_id]
+
+
+def _save_history_unlocked() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = HISTORY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(history_entries, indent=2), encoding="utf-8")
+    os.replace(tmp, HISTORY_FILE)
+
+
+def load_history() -> None:
+    with history_lock:
+        history_entries.clear()
+        if not HISTORY_FILE.exists():
+            return
+        try:
+            data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, list):
+                raise ValueError("History root must be a list.")
+            history_entries.extend(data)
+        except Exception:
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            quarantine = DATA_DIR / f"history.corrupt-{ts}.json"
+            os.replace(HISTORY_FILE, quarantine)
+
+
+def append_history(entry: dict) -> None:
+    with history_lock:
+        history_entries.append(entry)
+        _save_history_unlocked()
+
+
+def get_history_with_status() -> list[dict]:
+    with history_lock:
+        snapshot = [dict(e) for e in reversed(history_entries)]
+    for entry in snapshot:
+        fname = entry.get("filename") or ""
+        entry["file_exists"] = bool(fname and resolve_download_file(fname))
+    return snapshot
+
+
+def clear_history(section: str) -> list[dict]:
+    with history_lock:
+        history_entries[:] = [e for e in history_entries if e.get("status") != section]
+        _save_history_unlocked()
+    return get_history_with_status()
+
+
 def run_download(job_id: str) -> None:
     job = get_job(job_id)
     if not job:
@@ -223,6 +280,23 @@ def run_download(job_id: str) -> None:
             opts["format"] = "bestvideo+bestaudio/best"
         opts["merge_output_format"] = fmt
 
+    def record_completion(status: str, filename: str = "", error: str = "") -> None:
+        append_history(
+            {
+                "id": job_id,
+                "url": url,
+                "title": title,
+                "mode": mode,
+                "quality": quality,
+                "format": fmt,
+                "status": status,
+                "filename": filename,
+                "error": error,
+                "completed_at": datetime.now().isoformat(timespec="seconds"),
+            }
+        )
+        remove_job(job_id)
+
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -234,9 +308,9 @@ def run_download(job_id: str) -> None:
         saved_name = Path(final_path[-1]).name if final_path else expected.name
         if expected.exists():
             saved_name = expected.name
-        update_job(job_id, status="done", percent=100, speed="", eta="", filename=saved_name)
+        record_completion("done", filename=saved_name)
     except Exception as exc:
-        update_job(job_id, status="error", speed="", eta="", error=strip_ansi(str(exc)))
+        record_completion("error", error=strip_ansi(str(exc)))
 
 
 def worker_loop() -> None:
@@ -302,6 +376,8 @@ class ClipBoxHandler(BaseHTTPRequestHandler):
                 self.send_json({"jobs": list(jobs)})
         elif parsed.path == "/api/files":
             self.send_json({"files": list_downloads()})
+        elif parsed.path == "/api/history":
+            self.send_json({"entries": get_history_with_status()})
         elif parsed.path.startswith("/api/"):
             self.send_json({"error": "Not found"}, 404)
         else:
@@ -370,10 +446,27 @@ class ClipBoxHandler(BaseHTTPRequestHandler):
                 return
             self.send_json({"added": added}, 201)
 
-        elif parsed.path == "/api/queue/clear":
-            with jobs_lock:
-                jobs[:] = [j for j in jobs if j["status"] in {"queued", "downloading", "merging"}]
-                self.send_json({"jobs": list(jobs)})
+        elif parsed.path == "/api/history/clear":
+            section = str(body.get("section") or "")
+            if section not in {"done", "error"}:
+                self.send_json({"error": "Invalid history section."}, 400)
+                return
+            self.send_json({"entries": clear_history(section)})
+
+        elif parsed.path == "/api/locate":
+            name = str(body.get("name") or "")
+            target = resolve_download_file(name)
+            if not target:
+                self.send_json({"error": "File not found."}, 404)
+                return
+            try:
+                if os.name == "nt":
+                    subprocess.Popen(["explorer", f"/select,{target}"])
+                elif os.name == "posix":
+                    subprocess.Popen(["xdg-open", str(DOWNLOADS_DIR)])
+                self.send_json({"ok": True})
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, 500)
 
         elif parsed.path == "/api/open-folder":
             try:
@@ -406,6 +499,7 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
+    load_history()
     threading.Thread(target=worker_loop, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), ClipBoxHandler)
     url = f"http://127.0.0.1:{args.port}"

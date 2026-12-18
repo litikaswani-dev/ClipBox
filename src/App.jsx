@@ -35,6 +35,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import HistoryTab from '@/components/HistoryTab';
 
 const VIDEO_FORMATS = ['mp4', 'mkv', 'webm'];
 const AUDIO_FORMATS = ['mp3', 'm4a', 'wav', 'flac'];
@@ -89,6 +90,8 @@ export default function App() {
   const [format, setFormat] = useState('mp4');
   const [jobs, setJobs] = useState([]);
   const [files, setFiles] = useState([]);
+  const [history, setHistory] = useState([]);
+  const [activeTab, setActiveTab] = useState('queue');
   const [queueError, setQueueError] = useState('');
   const [thumbnails, setThumbnails] = useState({});
   const [backendConnected, setBackendConnected] = useState(true);
@@ -112,6 +115,15 @@ export default function App() {
     }
   }
 
+  async function refreshHistory() {
+    try {
+      const res = await fetch('/api/history');
+      if (res.ok) setHistory((await res.json()).entries || []);
+    } catch {
+      // Ignore transient polling failures
+    }
+  }
+
   async function refreshQueue() {
     try {
       const res = await fetch('/api/queue');
@@ -122,9 +134,10 @@ export default function App() {
       setBackendConnected(true);
       const next = (await res.json()).jobs || [];
       setJobs((prev) => {
-        const hadActive = prev.some((j) => j.status === 'downloading' || j.status === 'merging');
-        const hasDoneNow = next.some((j) => j.status === 'done');
-        if (hadActive && hasDoneNow) refreshFiles();
+        if (next.length < prev.length) {
+          refreshFiles();
+          refreshHistory();
+        }
         return next;
       });
     } catch {
@@ -135,6 +148,7 @@ export default function App() {
   useEffect(() => {
     refreshFiles();
     refreshQueue();
+    refreshHistory();
   }, []);
 
   const hasActiveJobs = jobs.some((j) => ['queued', 'downloading', 'merging'].includes(j.status));
@@ -246,9 +260,57 @@ export default function App() {
     }
   }
 
-  async function handleClearFinished() {
-    const res = await fetch('/api/queue/clear', { method: 'POST' });
-    if (res.ok) setJobs((await res.json()).jobs || []);
+  async function handleRedownload(entry) {
+    if (entry.status === 'done' && entry.file_exists) {
+      if (!window.confirm('This will create a second copy. Continue?')) return;
+    }
+    setQueueError('');
+    try {
+      const res = await fetch('/api/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: [
+            {
+              url: entry.url,
+              title: entry.title,
+              mode: entry.mode,
+              quality: entry.quality,
+              format: entry.format,
+            },
+          ],
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to queue download.');
+      refreshQueue();
+    } catch (err) {
+      setQueueError(err.message);
+    }
+  }
+
+  async function handleLocateFile(name) {
+    await fetch('/api/locate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  async function handleClearHistory(section) {
+    const label = section === 'done' ? 'completed' : 'failed';
+    if (!window.confirm(`Clear all ${label} history entries?`)) return;
+    const res = await fetch('/api/history/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ section }),
+    });
+    if (res.ok) setHistory((await res.json()).entries || []);
+  }
+
+  function handleTabChange(nextTab) {
+    setActiveTab(nextTab);
+    if (nextTab === 'history') refreshHistory();
   }
 
   async function handleOpenFolder() {
@@ -260,7 +322,10 @@ export default function App() {
     const res = await fetch(`/api/files?name=${encodeURIComponent(name)}`, {
       method: 'DELETE',
     });
-    if (res.ok) setFiles((await res.json()).files || []);
+    if (res.ok) {
+      setFiles((await res.json()).files || []);
+      refreshHistory();
+    }
   }
 
   const allSelected =
@@ -569,10 +634,10 @@ export default function App() {
           </Card>
         )}
 
-        {/* Merged Queue & Downloads Tabs */}
+        {/* Merged Queue, Downloads & History Tabs */}
         <Card>
           <CardContent className="p-6">
-            <Tabs defaultValue="queue">
+            <Tabs value={activeTab} onValueChange={handleTabChange}>
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <TabsList>
                   <TabsTrigger value="queue">
@@ -590,14 +655,15 @@ export default function App() {
                       {files.length}
                     </span>
                   </TabsTrigger>
+                  <TabsTrigger value="history">
+                    History
+                    <span className="rounded-md bg-black/20 px-1.5 py-0.5 text-xs tabular-nums">
+                      {history.length}
+                    </span>
+                  </TabsTrigger>
                 </TabsList>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {jobs.some((j) => j.status === 'done' || j.status === 'error') && (
-                    <Button variant="outline" onClick={handleClearFinished}>
-                      Clear Finished
-                    </Button>
-                  )}
                   <Button variant="outline" onClick={refreshFiles}>
                     <RefreshCw className="h-4 w-4" />
                     Refresh
@@ -617,7 +683,7 @@ export default function App() {
                     </div>
                     <div className="flex flex-col gap-1.5">
                       <h3 className="font-display text-base font-semibold text-foreground">
-                        Ready for your first download
+                        No active downloads
                       </h3>
                       <p className="text-sm text-muted-foreground">
                         Paste a public link above to inspect available qualities and add it to the queue.
@@ -819,6 +885,15 @@ export default function App() {
                     </ul>
                   </div>
                 )}
+              </TabsContent>
+
+              <TabsContent value="history">
+                <HistoryTab
+                  entries={history}
+                  onRedownload={handleRedownload}
+                  onLocate={handleLocateFile}
+                  onClear={handleClearHistory}
+                />
               </TabsContent>
             </Tabs>
           </CardContent>
