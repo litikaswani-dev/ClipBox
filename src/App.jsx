@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   ClipboardPaste,
   Download,
@@ -16,6 +17,8 @@ import {
   Loader2,
   Moon,
   Music,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Sun,
@@ -78,6 +81,18 @@ function isAudioFile(name) {
   return AUDIO_FORMATS.includes(fileExtension(name));
 }
 
+function splitDownloadPath(relName) {
+  const parts = (relName || '').split('/').filter(Boolean);
+  if (parts.length <= 1) {
+    return { folder: '', base: relName, category: 'other' };
+  }
+  const base = parts[parts.length - 1];
+  const top = parts[0];
+  const folder = parts.slice(0, -1).join(' / ');
+  const category = ['videos', 'audio', 'playlists'].includes(top) ? top : 'other';
+  return { folder, base, category };
+}
+
 export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('clipbox-theme') || 'dark');
   const [url, setUrl] = useState('');
@@ -90,6 +105,7 @@ export default function App() {
   const [format, setFormat] = useState('mp4');
   const [jobs, setJobs] = useState([]);
   const [files, setFiles] = useState([]);
+  const [downloadsFilter, setDownloadsFilter] = useState('all');
   const [history, setHistory] = useState([]);
   const [activeTab, setActiveTab] = useState('queue');
   const [queueError, setQueueError] = useState('');
@@ -151,7 +167,9 @@ export default function App() {
     refreshHistory();
   }, []);
 
-  const hasActiveJobs = jobs.some((j) => ['queued', 'downloading', 'merging'].includes(j.status));
+  const hasActiveJobs = jobs.some((j) =>
+    ['queued', 'downloading', 'merging', 'cancelling', 'pausing', 'cancelled'].includes(j.status)
+  );
 
   useEffect(() => {
     if (!hasActiveJobs) return undefined;
@@ -235,7 +253,14 @@ export default function App() {
     const items = info.is_playlist
       ? info.entries
           .filter((entry) => selectedIds.includes(entry.id))
-          .map((entry) => ({ url: entry.url, title: entry.title, mode, quality, format }))
+          .map((entry) => ({
+            url: entry.url,
+            title: entry.title,
+            playlist_title: info.title,
+            mode,
+            quality,
+            format,
+          }))
       : [{ url: info.url, title: info.title, mode, quality, format }];
 
     if (!items.length) {
@@ -274,6 +299,7 @@ export default function App() {
             {
               url: entry.url,
               title: entry.title,
+              playlist_title: entry.playlist_title || '',
               mode: entry.mode,
               quality: entry.quality,
               format: entry.format,
@@ -287,6 +313,38 @@ export default function App() {
     } catch (err) {
       setQueueError(err.message);
     }
+  }
+
+  async function handleCancelJob(id) {
+    const res = await fetch('/api/queue/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) setJobs((await res.json()).jobs || []);
+  }
+
+  async function handlePauseJob(id) {
+    const res = await fetch('/api/queue/pause', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) setJobs((await res.json()).jobs || []);
+  }
+
+  async function handleResumeJob(id) {
+    const res = await fetch('/api/queue/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) setJobs((await res.json()).jobs || []);
+  }
+
+  async function handleCancelAll() {
+    const res = await fetch('/api/queue/cancel-all', { method: 'POST' });
+    if (res.ok) setJobs((await res.json()).jobs || []);
   }
 
   async function handleLocateFile(name) {
@@ -510,22 +568,49 @@ export default function App() {
                   </div>
 
                   <ul className="max-h-64 divide-y divide-border overflow-y-auto rounded-[12px] border border-border bg-secondary/50">
-                    {info.entries.map((entry) => (
-                      <li key={entry.id}>
-                        <label className="grid cursor-pointer grid-cols-[auto_1fr_auto] items-center gap-3 px-4 py-2.5 text-sm transition-colors hover:bg-accent/50">
-                          <input
-                            type="checkbox"
-                            className="h-4 w-4 rounded accent-primary"
-                            checked={selectedIds.includes(entry.id)}
-                            onChange={() => toggleEntry(entry.id)}
-                          />
-                          <span className="truncate text-foreground">{entry.title}</span>
-                          <span className="text-xs text-muted-foreground tabular-nums">
-                            {formatDuration(entry.duration)}
-                          </span>
-                        </label>
-                      </li>
-                    ))}
+                    {info.entries.map((entry) => {
+                      const checked = selectedIds.includes(entry.id);
+                      return (
+                        <li key={entry.id}>
+                          <label
+                            className={`grid cursor-pointer grid-cols-[auto_1fr_auto] items-center gap-3 px-4 py-2.5 text-sm transition-colors ${
+                              checked
+                                ? 'bg-primary/10 hover:bg-primary/15'
+                                : 'hover:bg-accent/50'
+                            }`}
+                          >
+                            <span className="relative flex h-[18px] w-[18px] shrink-0 items-center justify-center">
+                              <input
+                                type="checkbox"
+                                className="peer sr-only"
+                                checked={checked}
+                                onChange={() => toggleEntry(entry.id)}
+                              />
+                              <span
+                                aria-hidden="true"
+                                className={`flex h-[18px] w-[18px] items-center justify-center rounded-[6px] border transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-background ${
+                                  checked
+                                    ? 'border-primary bg-primary text-primary-foreground shadow-[0_0_12px_-3px_rgba(249,115,22,0.7)]'
+                                    : 'border-[var(--border-strong)] bg-card text-transparent hover:border-primary/60'
+                                }`}
+                              >
+                                <Check className="h-3 w-3 stroke-[3]" />
+                              </span>
+                            </span>
+                            <span
+                              className={`truncate transition-colors ${
+                                checked ? 'font-medium text-foreground' : 'text-foreground/85'
+                              }`}
+                            >
+                              {entry.title}
+                            </span>
+                            <span className="text-xs text-muted-foreground tabular-nums">
+                              {formatDuration(entry.duration)}
+                            </span>
+                          </label>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               ) : (
@@ -664,6 +749,13 @@ export default function App() {
                 </TabsList>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {activeTab === 'queue' &&
+                    jobs.filter((j) => ['queued', 'downloading', 'paused'].includes(j.status)).length >= 2 && (
+                      <Button variant="destructive" onClick={handleCancelAll}>
+                        <X className="h-4 w-4" />
+                        Cancel All
+                      </Button>
+                    )}
                   <Button variant="outline" onClick={refreshFiles}>
                     <RefreshCw className="h-4 w-4" />
                     Refresh
@@ -748,7 +840,7 @@ export default function App() {
                                 <span className="rounded-[7px] border border-border bg-card px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
                                   {qualityLabel} {job.format.toUpperCase()}
                                 </span>
-                                {job.status === 'done' && (
+                                {job.status === 'done' ? (
                                   <button
                                     type="button"
                                     onClick={handleOpenFolder}
@@ -757,18 +849,80 @@ export default function App() {
                                   >
                                     <ExternalLink className="h-3.5 w-3.5" />
                                   </button>
+                                ) : job.status !== 'cancelled' && (
+                                  <div className="flex items-center gap-1.5">
+                                    {job.status === 'paused' ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleResumeJob(job.id)}
+                                        aria-label="Resume download"
+                                        title="Resume download"
+                                        className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] border border-primary/50 bg-primary/15 text-primary transition-colors hover:bg-primary hover:text-primary-foreground cursor-pointer"
+                                      >
+                                        <Play className="h-3.5 w-3.5" />
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          job.status === 'merging' ||
+                                          job.status === 'cancelling' ||
+                                          job.status === 'pausing'
+                                        }
+                                        onClick={() => handlePauseJob(job.id)}
+                                        aria-label="Pause download"
+                                        title={
+                                          job.status === 'merging'
+                                            ? 'Cannot pause while merging'
+                                            : 'Pause download'
+                                        }
+                                        className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] border border-border bg-card text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
+                                      >
+                                        <Pause className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        job.status === 'merging' ||
+                                        job.status === 'cancelling' ||
+                                        job.status === 'pausing'
+                                      }
+                                      onClick={() => handleCancelJob(job.id)}
+                                      aria-label={
+                                        job.status === 'merging'
+                                          ? 'Cannot cancel while merging'
+                                          : 'Cancel download'
+                                      }
+                                      title={
+                                        job.status === 'merging'
+                                          ? 'Cannot cancel while merging'
+                                          : 'Cancel download'
+                                      }
+                                      className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] border border-border bg-card text-muted-foreground transition-colors hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
                                 )}
                               </div>
                             </div>
 
                             <Progress
-                              value={job.status === 'error' ? 100 : job.percent || 0}
+                              value={
+                                job.status === 'error' || job.status === 'cancelled'
+                                  ? 100
+                                  : job.percent || 0
+                              }
                               indicatorClassName={
                                 job.status === 'done'
                                   ? 'bg-success'
-                                  : job.status === 'merging'
+                                  : job.status === 'merging' ||
+                                      job.status === 'pausing' ||
+                                      job.status === 'paused' ||
+                                      job.status === 'cancelling'
                                     ? 'bg-warning'
-                                    : job.status === 'error'
+                                    : job.status === 'error' || job.status === 'cancelled'
                                       ? 'bg-destructive'
                                       : 'bg-primary'
                               }
@@ -779,21 +933,35 @@ export default function App() {
                                 className={`font-medium capitalize ${
                                   job.status === 'done'
                                     ? 'text-success'
-                                    : job.status === 'merging'
+                                    : job.status === 'merging' ||
+                                        job.status === 'pausing' ||
+                                        job.status === 'paused' ||
+                                        job.status === 'cancelling'
                                       ? 'text-warning'
-                                      : job.status === 'error'
+                                      : job.status === 'error' || job.status === 'cancelled'
                                         ? 'text-destructive'
                                         : 'text-foreground'
                                 }`}
                               >
-                                {job.status}
+                                {job.status === 'cancelling'
+                                  ? 'Cancelling…'
+                                  : job.status === 'pausing'
+                                    ? 'Pausing…'
+                                    : job.status}
                               </span>
                               <span className="truncate tabular-nums">
                                 {job.status === 'downloading' &&
                                   [`${job.percent}%`, job.speed, job.eta ? `ETA ${job.eta}` : '']
                                     .filter(Boolean)
                                     .join(' • ')}
+                                {job.status === 'paused' &&
+                                  [`${job.percent}%`, 'Paused — partial file saved']
+                                    .filter(Boolean)
+                                    .join(' • ')}
+                                {job.status === 'pausing' && 'Pausing download…'}
                                 {job.status === 'merging' && 'Combining streams with ffmpeg…'}
+                                {job.status === 'cancelling' && 'Stopping and cleaning up partial files…'}
+                                {job.status === 'cancelled' && 'Cancelled'}
                                 {job.status === 'done' && job.filename}
                                 {job.status === 'error' && job.error}
                               </span>
@@ -823,66 +991,129 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="flex flex-col gap-3">
-                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                      <HardDrive className="h-3.5 w-3.5" />
-                      <span className="tabular-nums">
-                        {files.length} {files.length === 1 ? 'file' : 'files'} &bull;{' '}
-                        {formatSize(totalBytes)} total
-                      </span>
-                    </div>
-                    <ul className="flex flex-col gap-2">
-                      {files.map((file) => {
-                        const ext = fileExtension(file.name);
-                        const audio = isAudioFile(file.name);
-                        return (
-                          <li
-                            key={file.name}
-                            className="flex items-center justify-between gap-4 rounded-[12px] border border-border bg-secondary/50 px-4 py-2.5 transition-colors hover:border-[var(--border-strong)] hover:bg-accent/40"
-                          >
-                            <div className="flex min-w-0 items-center gap-3">
-                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] border border-border bg-card text-primary">
-                                {audio ? (
-                                  <Music className="h-4 w-4" />
-                                ) : (
-                                  <Film className="h-4 w-4" />
-                                )}
-                              </div>
-                              <div className="min-w-0">
-                                <div className="truncate text-sm font-medium text-foreground">
-                                  {file.name}
-                                </div>
-                                <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
-                                  {ext && (
-                                    <span className="rounded bg-card px-1.5 py-0.5 text-[11px] font-medium uppercase">
-                                      {ext}
-                                    </span>
-                                  )}
-                                  <span>{formatSize(file.size)}</span>
-                                </div>
-                              </div>
-                            </div>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {[
+                          { id: 'all', label: 'All' },
+                          { id: 'videos', label: 'Videos' },
+                          { id: 'audio', label: 'Audio' },
+                          { id: 'playlists', label: 'Playlists' },
+                        ].map((f) => {
+                          const count =
+                            f.id === 'all'
+                              ? files.length
+                              : files.filter((file) => splitDownloadPath(file.name).category === f.id)
+                                  .length;
+                          const active = downloadsFilter === f.id;
+                          return (
+                            <button
+                              key={f.id}
+                              type="button"
+                              onClick={() => setDownloadsFilter(f.id)}
+                              className={`inline-flex h-8 items-center gap-1.5 rounded-[8px] border px-3 text-xs font-medium transition-colors cursor-pointer ${
+                                active
+                                  ? 'border-primary/60 bg-primary/15 text-primary'
+                                  : 'border-border bg-secondary/70 text-muted-foreground hover:bg-accent hover:text-foreground'
+                              }`}
+                            >
+                              <span>{f.label}</span>
+                              <span className="tabular-nums opacity-75">{count}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
 
-                            <div className="flex shrink-0 items-center gap-2">
-                              <Button
-                                variant="outline"
-                                onClick={handleOpenFolder}
-                                aria-label="Open downloads folder"
-                              >
-                                <ExternalLink className="h-4 w-4" />
-                                <span className="hidden sm:inline">Open</span>
-                              </Button>
-                              <Button
-                                variant="destructive"
-                                onClick={() => handleDeleteFile(file.name)}
-                              >
-                                <Trash2 className="h-4 w-4" />
-                                <span className="hidden sm:inline">Delete</span>
-                              </Button>
-                            </div>
-                          </li>
+                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <HardDrive className="h-3.5 w-3.5" />
+                        <span className="tabular-nums">
+                          {files.length} {files.length === 1 ? 'file' : 'files'} &bull;{' '}
+                          {formatSize(totalBytes)} total
+                        </span>
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const visibleFiles =
+                        downloadsFilter === 'all'
+                          ? files
+                          : files.filter(
+                              (file) => splitDownloadPath(file.name).category === downloadsFilter
+                            );
+                      if (visibleFiles.length === 0) {
+                        return (
+                          <div className="flex flex-col items-center justify-center gap-2 rounded-[14px] border border-dashed border-border bg-secondary/25 px-6 py-10 text-center">
+                            <FolderOpen className="h-6 w-6 text-muted-foreground" />
+                            <p className="text-sm text-muted-foreground">
+                              No files in this folder yet.
+                            </p>
+                          </div>
                         );
-                      })}
-                    </ul>
+                      }
+                      return (
+                        <ul className="flex flex-col gap-2">
+                          {visibleFiles.map((file) => {
+                            const { folder, base, category } = splitDownloadPath(file.name);
+                            const ext = fileExtension(base);
+                            const audio = isAudioFile(base);
+                            return (
+                              <li
+                                key={file.name}
+                                className="flex items-center justify-between gap-4 rounded-[12px] border border-border bg-secondary/50 px-4 py-2.5 transition-colors hover:border-[var(--border-strong)] hover:bg-accent/40"
+                              >
+                                <div className="flex min-w-0 items-center gap-3">
+                                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] border border-border bg-card text-primary">
+                                    {category === 'playlists' ? (
+                                      <ListMusic className="h-4 w-4" />
+                                    ) : audio ? (
+                                      <Music className="h-4 w-4" />
+                                    ) : (
+                                      <Film className="h-4 w-4" />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="truncate text-sm font-medium text-foreground">
+                                      {base}
+                                    </div>
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                                      {folder && (
+                                        <span className="inline-flex items-center gap-1 rounded bg-card px-1.5 py-0.5 text-[11px] font-medium text-foreground/80">
+                                          <Folder className="h-3 w-3 text-primary" />
+                                          {folder}
+                                        </span>
+                                      )}
+                                      {ext && (
+                                        <span className="rounded bg-card px-1.5 py-0.5 text-[11px] font-medium uppercase">
+                                          {ext}
+                                        </span>
+                                      )}
+                                      <span>{formatSize(file.size)}</span>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <Button
+                                    variant="outline"
+                                    onClick={() => handleLocateFile(file.name)}
+                                    aria-label="Locate file in folder"
+                                  >
+                                    <ExternalLink className="h-4 w-4" />
+                                    <span className="hidden sm:inline">Locate</span>
+                                  </Button>
+                                  <Button
+                                    variant="destructive"
+                                    onClick={() => handleDeleteFile(file.name)}
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                    <span className="hidden sm:inline">Delete</span>
+                                  </Button>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      );
+                    })()}
                   </div>
                 )}
               </TabsContent>

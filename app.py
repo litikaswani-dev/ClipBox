@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import mimetypes
 import os
@@ -10,6 +11,7 @@ import queue
 import re
 import subprocess
 import threading
+import time
 import uuid
 import webbrowser
 from datetime import datetime
@@ -34,8 +36,18 @@ INVALID_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 # shortcut: queue state lives in memory and resets when app.py restarts.
 jobs: list[dict] = []
+cancelled_ids: set[str] = set()
+paused_ids: set[str] = set()
 jobs_lock = threading.Lock()
 work_queue: queue.Queue[str] = queue.Queue()
+
+
+class DownloadCancelled(Exception):
+    """Raised inside yt-dlp hooks when the user cancels an active download."""
+
+
+class DownloadPaused(Exception):
+    """Raised inside yt-dlp hooks when the user pauses an active download."""
 
 history_entries: list[dict] = []
 history_lock = threading.Lock()
@@ -52,21 +64,32 @@ def safe_filename(name: str) -> str:
     return cleaned[:160] or "download"
 
 
-def unique_stem(title: str, ext: str) -> str:
+def target_subdir(mode: str, playlist_title: str = "") -> Path:
+    if playlist_title:
+        return Path("playlists") / safe_filename(playlist_title)
+    return Path("audio") if mode == "audio" else Path("videos")
+
+
+def unique_stem(title: str, ext: str, target_dir: Path = DOWNLOADS_DIR) -> str:
     base = safe_filename(title)
     candidate = base
     n = 1
-    while (DOWNLOADS_DIR / f"{candidate}.{ext}").exists():
+    while (target_dir / f"{candidate}.{ext}").exists():
         candidate = f"{base} ({n})"
         n += 1
     return candidate
 
 
 def resolve_download_file(name: str) -> Path | None:
-    if not name or name != Path(name).name:
+    rel = (name or "").strip().lstrip("/\\")
+    if not rel:
         return None
-    target = (DOWNLOADS_DIR / name).resolve()
-    if target.parent != DOWNLOADS_DIR.resolve() or not target.is_file():
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return None
+    root = DOWNLOADS_DIR.resolve()
+    target = (root / rel_path).resolve()
+    if root not in target.parents or not target.is_file():
         return None
     return target
 
@@ -171,6 +194,150 @@ def remove_job(job_id: str) -> None:
         jobs[:] = [j for j in jobs if j["id"] != job_id]
 
 
+def schedule_job_removal(job_id: str, delay: float = 1.5) -> None:
+    timer = threading.Timer(delay, remove_job, args=[job_id])
+    timer.daemon = True
+    timer.start()
+
+
+def is_cancelled(job_id: str) -> bool:
+    with jobs_lock:
+        return job_id in cancelled_ids
+
+
+def is_paused(job_id: str) -> bool:
+    with jobs_lock:
+        return job_id in paused_ids
+
+
+def cancel_job(job_id: str) -> str:
+    """Cancel a queued, paused, or downloading job; returns 'ok', 'merging', or 'missing'."""
+    cleanup_target: tuple[Path, str] | None = None
+    should_schedule_removal = False
+    with jobs_lock:
+        for job in jobs:
+            if job["id"] == job_id:
+                status = job["status"]
+                if status in {"merging", "cancelling", "cancelled"}:
+                    return "merging" if status == "merging" else "ok"
+                paused_ids.discard(job_id)
+                cancelled_ids.add(job_id)
+                if status in {"queued", "paused"}:
+                    if status == "paused" and job.get("stem"):
+                        rel_dir = target_subdir(job["mode"], job.get("playlist_title") or "")
+                        cleanup_target = (DOWNLOADS_DIR / rel_dir, job["stem"])
+                    job["status"] = "cancelled"
+                    job["speed"] = ""
+                    job["eta"] = ""
+                    should_schedule_removal = True
+                else:
+                    job["status"] = "cancelling"
+                    job["speed"] = ""
+                    job["eta"] = ""
+                break
+        else:
+            return "missing"
+
+    if should_schedule_removal:
+        schedule_job_removal(job_id)
+    if cleanup_target:
+        cleanup_partial_files(*cleanup_target)
+    return "ok"
+
+
+def pause_job(job_id: str) -> str:
+    """Pause a queued or downloading job; returns 'ok', 'invalid', or 'missing'."""
+    with jobs_lock:
+        for job in jobs:
+            if job["id"] == job_id:
+                status = job["status"]
+                if status in {"merging", "cancelling", "cancelled", "pausing", "paused"}:
+                    return "invalid" if status in {"merging", "cancelling", "cancelled"} else "ok"
+                paused_ids.add(job_id)
+                if status == "queued":
+                    job["status"] = "paused"
+                else:
+                    job["status"] = "pausing"
+                job["speed"] = ""
+                job["eta"] = ""
+                return "ok"
+    return "missing"
+
+
+def resume_job(job_id: str) -> str:
+    """Re-queue a paused job; returns 'ok', 'invalid', or 'missing'."""
+    with jobs_lock:
+        for job in jobs:
+            if job["id"] == job_id:
+                if job["status"] != "paused":
+                    return "invalid"
+                paused_ids.discard(job_id)
+                cancelled_ids.discard(job_id)
+                job["status"] = "queued"
+                job["speed"] = ""
+                job["eta"] = ""
+                work_queue.put(job_id)
+                return "ok"
+    return "missing"
+
+
+def cancel_all_jobs() -> list[dict]:
+    cleanup_targets: list[tuple[Path, str]] = []
+    removal_ids: list[str] = []
+    with jobs_lock:
+        for job in jobs:
+            status = job["status"]
+            if status in {"merging", "cancelling", "cancelled"}:
+                continue
+            paused_ids.discard(job["id"])
+            cancelled_ids.add(job["id"])
+            if status in {"queued", "paused"}:
+                if status == "paused" and job.get("stem"):
+                    rel_dir = target_subdir(job["mode"], job.get("playlist_title") or "")
+                    cleanup_targets.append((DOWNLOADS_DIR / rel_dir, job["stem"]))
+                job["status"] = "cancelled"
+                removal_ids.append(job["id"])
+            else:
+                job["status"] = "cancelling"
+            job["speed"] = ""
+            job["eta"] = ""
+        snapshot = list(jobs)
+
+    for jid in removal_ids:
+        schedule_job_removal(jid)
+    for dest_dir, stem in cleanup_targets:
+        cleanup_partial_files(dest_dir, stem)
+    return snapshot
+
+
+def cleanup_partial_files(dest_dir: Path, stem: str) -> None:
+    if not dest_dir.exists() or not stem:
+        return
+    # Force GC so yt-dlp's unclosed BufferedWriter handles release on Windows before unlink.
+    gc.collect()
+    targets = [
+        entry
+        for entry in dest_dir.iterdir()
+        if entry.is_file() and (entry.name == stem or entry.name.startswith(f"{stem}."))
+    ]
+    for entry in targets:
+        for attempt in range(5):
+            try:
+                entry.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                if attempt < 4:
+                    gc.collect()
+                    time.sleep(0.15)
+            except OSError:
+                break
+    try:
+        if dest_dir.exists() and not any(dest_dir.iterdir()):
+            dest_dir.rmdir()
+    except OSError:
+        pass
+
+
 def _save_history_unlocked() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     tmp = HISTORY_FILE.with_suffix(".tmp")
@@ -217,21 +384,36 @@ def clear_history(section: str) -> list[dict]:
 
 
 def run_download(job_id: str) -> None:
-    job = get_job(job_id)
-    if not job:
+    if is_cancelled(job_id):
+        with jobs_lock:
+            cancelled_ids.discard(job_id)
+        return
+    if is_paused(job_id):
         return
 
-    update_job(job_id, status="downloading", percent=0, speed="", eta="", error="")
+    job = get_job(job_id)
+    if not job or job["status"] in {"paused", "cancelled"}:
+        return
+
     url = job["url"]
     mode = job["mode"]
     quality = str(job["quality"])
     fmt = job["format"]
     title = job["title"]
+    playlist_title = job.get("playlist_title") or ""
 
-    stem = unique_stem(title, fmt)
+    rel_dir = target_subdir(mode, playlist_title)
+    dest_dir = DOWNLOADS_DIR / rel_dir
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stem = job.get("stem") or unique_stem(title, fmt, dest_dir)
+    update_job(job_id, status="downloading", stem=stem, speed="", eta="", error="")
     final_path: list[str] = []
 
     def progress_hook(d: dict) -> None:
+        if is_cancelled(job_id):
+            raise DownloadCancelled()
+        if is_paused(job_id):
+            raise DownloadPaused()
         status = d.get("status")
         if status == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -255,7 +437,7 @@ def run_download(job_id: str) -> None:
                 final_path.append(fp)
 
     opts: dict = {
-        "outtmpl": str(DOWNLOADS_DIR / f"{stem}.%(ext)s"),
+        "outtmpl": str(dest_dir / f"{stem}.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -289,6 +471,7 @@ def run_download(job_id: str) -> None:
                 "mode": mode,
                 "quality": quality,
                 "format": fmt,
+                "playlist_title": playlist_title,
                 "status": status,
                 "filename": filename,
                 "error": error,
@@ -304,13 +487,31 @@ def run_download(job_id: str) -> None:
                 fp = (info.get("requested_downloads") or [{}])[0].get("filepath")
                 if fp:
                     final_path.append(fp)
-        expected = DOWNLOADS_DIR / f"{stem}.{fmt}"
+        expected = dest_dir / f"{stem}.{fmt}"
         saved_name = Path(final_path[-1]).name if final_path else expected.name
         if expected.exists():
             saved_name = expected.name
-        record_completion("done", filename=saved_name)
+        saved_rel = (rel_dir / saved_name).as_posix()
+        record_completion("done", filename=saved_rel)
+    except DownloadPaused:
+        update_job(job_id, status="paused", speed="", eta="")
+    except DownloadCancelled:
+        update_job(job_id, status="cancelled", speed="", eta="")
+        cleanup_partial_files(dest_dir, stem)
+        schedule_job_removal(job_id)
     except Exception as exc:
-        record_completion("error", error=strip_ansi(str(exc)))
+        if is_cancelled(job_id):
+            update_job(job_id, status="cancelled", speed="", eta="")
+            cleanup_partial_files(dest_dir, stem)
+            schedule_job_removal(job_id)
+        elif is_paused(job_id):
+            update_job(job_id, status="paused", speed="", eta="")
+        else:
+            record_completion("error", error=strip_ansi(str(exc)))
+    finally:
+        with jobs_lock:
+            cancelled_ids.discard(job_id)
+            paused_ids.discard(job_id)
 
 
 def worker_loop() -> None:
@@ -318,19 +519,27 @@ def worker_loop() -> None:
         job_id = work_queue.get()
         try:
             run_download(job_id)
+        except Exception:
+            pass
         finally:
             work_queue.task_done()
 
 
 def list_downloads() -> list[dict]:
     files = []
-    for entry in DOWNLOADS_DIR.iterdir():
+    for entry in DOWNLOADS_DIR.rglob("*"):
         if not entry.is_file() or entry.name.startswith("."):
             continue
         if entry.suffix.lower() in {".part", ".ytdl", ".tmp"}:
             continue
         stat = entry.stat()
-        files.append({"name": entry.name, "size": stat.st_size, "mtime": stat.st_mtime})
+        files.append(
+            {
+                "name": entry.relative_to(DOWNLOADS_DIR).as_posix(),
+                "size": stat.st_size,
+                "mtime": stat.st_mtime,
+            }
+        )
     files.sort(key=lambda f: f["mtime"], reverse=True)
     return files
 
@@ -413,6 +622,7 @@ class ClipBoxHandler(BaseHTTPRequestHandler):
                 fmt = str(item.get("format") or ("mp3" if mode == "audio" else "mp4")).lower()
                 quality = str(item.get("quality") or ("192" if mode == "audio" else "best"))
                 title = str(item.get("title") or "Untitled").strip() or "Untitled"
+                playlist_title = str(item.get("playlist_title") or "").strip()
 
                 if not is_http_url(url):
                     continue
@@ -427,6 +637,7 @@ class ClipBoxHandler(BaseHTTPRequestHandler):
                     "id": uuid.uuid4().hex[:8],
                     "url": url,
                     "title": title,
+                    "playlist_title": playlist_title,
                     "mode": mode,
                     "quality": quality,
                     "format": fmt,
@@ -445,6 +656,45 @@ class ClipBoxHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "No valid URLs to queue."}, 400)
                 return
             self.send_json({"added": added}, 201)
+
+        elif parsed.path == "/api/queue/cancel":
+            job_id = str(body.get("id") or "").strip()
+            result = cancel_job(job_id)
+            if result == "missing":
+                self.send_json({"error": "Job not found."}, 404)
+                return
+            if result == "merging":
+                self.send_json({"error": "Cannot cancel while merging."}, 409)
+                return
+            with jobs_lock:
+                self.send_json({"ok": True, "jobs": list(jobs)})
+
+        elif parsed.path == "/api/queue/cancel-all":
+            self.send_json({"jobs": cancel_all_jobs()})
+
+        elif parsed.path == "/api/queue/pause":
+            job_id = str(body.get("id") or "").strip()
+            result = pause_job(job_id)
+            if result == "missing":
+                self.send_json({"error": "Job not found."}, 404)
+                return
+            if result == "invalid":
+                self.send_json({"error": "Cannot pause job in its current state."}, 409)
+                return
+            with jobs_lock:
+                self.send_json({"ok": True, "jobs": list(jobs)})
+
+        elif parsed.path == "/api/queue/resume":
+            job_id = str(body.get("id") or "").strip()
+            result = resume_job(job_id)
+            if result == "missing":
+                self.send_json({"error": "Job not found."}, 404)
+                return
+            if result == "invalid":
+                self.send_json({"error": "Job is not paused."}, 409)
+                return
+            with jobs_lock:
+                self.send_json({"ok": True, "jobs": list(jobs)})
 
         elif parsed.path == "/api/history/clear":
             section = str(body.get("section") or "")
