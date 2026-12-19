@@ -24,6 +24,8 @@ class HistoryTests(unittest.TestCase):
             app.jobs.clear()
             app.cancelled_ids.clear()
             app.paused_ids.clear()
+            app.auto_resume_ids.clear()
+            app.work_queue.clear()
         with app.history_lock:
             app.history_entries.clear()
 
@@ -309,6 +311,89 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(app.cancel_job("p1"), "ok")
         self.assertFalse((app.DOWNLOADS_DIR / "videos" / "Long Video.mp4.part").exists())
         self.assertIsNone(app.get_job("p1"))
+
+    def test_clear_history_all_and_bulk_pause_resume(self):
+        app.append_history({"id": "1", "status": "done", "filename": ""})
+        app.append_history({"id": "2", "status": "error", "filename": ""})
+        self.assertEqual(app.clear_history("all"), [])
+
+        with app.jobs_lock:
+            app.jobs.extend([
+                {"id": "a", "status": "downloading"},
+                {"id": "b", "status": "queued"},
+                {"id": "c", "status": "merging"},
+            ])
+            app.work_queue.append("b")
+
+        app.pause_all_jobs()
+        with app.jobs_lock:
+            self.assertEqual([(j["id"], j["status"]) for j in app.jobs], [("a", "pausing"), ("b", "paused"), ("c", "merging")])
+            self.assertEqual(list(app.work_queue), [])
+
+        app.resume_all_jobs()
+        with app.jobs_lock:
+            self.assertEqual([(j["id"], j["status"]) for j in app.jobs], [("a", "pausing"), ("b", "queued"), ("c", "merging")])
+            self.assertEqual(list(app.work_queue), ["b"])
+
+    def test_prioritize_job_auto_pauses_active_and_resumes_after(self):
+        def make_job(jid, title, status="queued"):
+            return {
+                "id": jid,
+                "url": f"https://example.com/{jid}",
+                "title": title,
+                "playlist_title": "",
+                "mode": "video",
+                "quality": "720",
+                "format": "mp4",
+                "status": status,
+                "percent": 0,
+                "speed": "",
+                "eta": "",
+                "filename": "",
+                "error": "",
+            }
+
+        j1 = make_job("j1", "First")
+        j2 = make_job("j2", "Second")
+        with app.jobs_lock:
+            app.jobs.extend([j1, j2])
+            app.enqueue_job_unlocked("j1")
+            app.enqueue_job_unlocked("j2")
+
+        seen_opts = []
+        order = []
+
+        class PriorityYDL:
+            def __init__(self, opts):
+                self.opts = opts
+                seen_opts.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True):
+                if url.endswith("/j1") and "j2" not in order:
+                    self.opts["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": 25, "total_bytes": 100})
+                    assert app.prioritize_job("j2") == "ok"
+                    self.opts["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": 30, "total_bytes": 100})
+                    return {}
+                order.append(url.rsplit("/", 1)[-1])
+                out = Path(self.opts["outtmpl"].replace("%(ext)s", "mp4"))
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"done")
+                return {"requested_downloads": [{"filepath": str(out)}]}
+
+        with patch.object(app.yt_dlp, "YoutubeDL", PriorityYDL):
+            while app.work_queue:
+                jid = app.work_queue.popleft()
+                app.run_download(jid)
+
+        self.assertEqual(order, ["j2", "j1"])
+        self.assertTrue(all(o["concurrent_fragment_downloads"] == 4 for o in seen_opts))
+        self.assertTrue(all(o["http_chunk_size"] == 1048576 for o in seen_opts))
 
 
 if __name__ == "__main__":

@@ -59,8 +59,6 @@ export default function HistoryTab({ entries, onRedownload, onLocate, onClear })
 
   const completed = filtered.filter((e) => e.status === 'done');
   const failed = filtered.filter((e) => e.status === 'error');
-  const hasCompleted = entries.some((e) => e.status === 'done');
-  const hasFailed = entries.some((e) => e.status === 'error');
 
   async function handleCopyUrl(entry) {
     try {
@@ -192,26 +190,15 @@ export default function HistoryTab({ entries, onRedownload, onLocate, onClear })
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={!hasCompleted}
-            onClick={() => onClear('done')}
-          >
-            <Trash2 className="h-4 w-4" />
-            Clear completed
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            disabled={!hasFailed}
-            onClick={() => onClear('error')}
-          >
-            <Trash2 className="h-4 w-4" />
-            Clear failed
-          </Button>
-        </div>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={entries.length === 0}
+          onClick={() => onClear('all')}
+        >
+          <Trash2 className="h-4 w-4" />
+          Clear History
+        </Button>
       </div>
 
       {filtered.length === 0 ? (

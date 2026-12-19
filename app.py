@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import copy
 import gc
 import json
 import mimetypes
 import os
-import queue
 import re
 import subprocess
 import threading
@@ -38,8 +39,22 @@ INVALID_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 jobs: list[dict] = []
 cancelled_ids: set[str] = set()
 paused_ids: set[str] = set()
+auto_resume_ids: set[str] = set()
 jobs_lock = threading.Lock()
-work_queue: queue.Queue[str] = queue.Queue()
+work_cond = threading.Condition(jobs_lock)
+work_queue: deque[str] = deque()
+cached_info: dict[str, tuple[float, dict]] = {}
+CACHE_TTL_SECONDS = 600.0
+
+
+def enqueue_job_unlocked(job_id: str, front: bool = False) -> None:
+    while job_id in work_queue:
+        work_queue.remove(job_id)
+    if front:
+        work_queue.appendleft(job_id)
+    else:
+        work_queue.append(job_id)
+    work_cond.notify()
 
 
 class DownloadCancelled(Exception):
@@ -221,6 +236,7 @@ def cancel_job(job_id: str) -> str:
                 if status in {"merging", "cancelling", "cancelled"}:
                     return "merging" if status == "merging" else "ok"
                 paused_ids.discard(job_id)
+                auto_resume_ids.discard(job_id)
                 cancelled_ids.add(job_id)
                 if status in {"queued", "paused"}:
                     if status == "paused" and job.get("stem"):
@@ -254,7 +270,10 @@ def pause_job(job_id: str) -> str:
                 if status in {"merging", "cancelling", "cancelled", "pausing", "paused"}:
                     return "invalid" if status in {"merging", "cancelling", "cancelled"} else "ok"
                 paused_ids.add(job_id)
+                auto_resume_ids.discard(job_id)
                 if status == "queued":
+                    while job_id in work_queue:
+                        work_queue.remove(job_id)
                     job["status"] = "paused"
                 else:
                     job["status"] = "pausing"
@@ -273,12 +292,84 @@ def resume_job(job_id: str) -> str:
                     return "invalid"
                 paused_ids.discard(job_id)
                 cancelled_ids.discard(job_id)
+                auto_resume_ids.discard(job_id)
                 job["status"] = "queued"
                 job["speed"] = ""
                 job["eta"] = ""
-                work_queue.put(job_id)
+                enqueue_job_unlocked(job_id)
                 return "ok"
     return "missing"
+
+
+def pause_all_jobs() -> list[dict]:
+    with jobs_lock:
+        for job in jobs:
+            status = job["status"]
+            if status not in {"queued", "downloading"}:
+                continue
+            auto_resume_ids.discard(job["id"])
+            paused_ids.add(job["id"])
+            if status == "queued":
+                while job["id"] in work_queue:
+                    work_queue.remove(job["id"])
+                job["status"] = "paused"
+            else:
+                job["status"] = "pausing"
+            job["speed"] = ""
+            job["eta"] = ""
+        return list(jobs)
+
+
+def resume_all_jobs() -> list[dict]:
+    with jobs_lock:
+        for job in jobs:
+            if job["status"] != "paused":
+                continue
+            paused_ids.discard(job["id"])
+            cancelled_ids.discard(job["id"])
+            auto_resume_ids.discard(job["id"])
+            job["status"] = "queued"
+            job["speed"] = ""
+            job["eta"] = ""
+            enqueue_job_unlocked(job["id"])
+        return list(jobs)
+
+
+def prioritize_job(job_id: str) -> str:
+    """Promote a queued/paused job to download next, auto-pausing any active download."""
+    with jobs_lock:
+        target = next((j for j in jobs if j["id"] == job_id), None)
+        if not target:
+            return "missing"
+        if target["status"] in {"downloading", "merging", "cancelling", "cancelled", "pausing"}:
+            return "ok" if target["status"] == "downloading" else "invalid"
+
+        paused_ids.discard(job_id)
+        cancelled_ids.discard(job_id)
+        auto_resume_ids.discard(job_id)
+        target["status"] = "queued"
+        target["speed"] = ""
+        target["eta"] = ""
+
+        # Auto-pause currently downloading job so the promoted job runs immediately.
+        for job in jobs:
+            if job["id"] != job_id and job["status"] == "downloading":
+                paused_ids.add(job["id"])
+                auto_resume_ids.add(job["id"])
+                job["status"] = "pausing"
+                job["speed"] = ""
+                job["eta"] = ""
+
+        # Move target right after any active/pausing/merging job in the display list.
+        jobs[:] = [j for j in jobs if j["id"] != job_id]
+        insert_idx = 0
+        for idx, job in enumerate(jobs):
+            if job["status"] in {"downloading", "merging", "pausing", "cancelling"}:
+                insert_idx = idx + 1
+        jobs.insert(insert_idx, target)
+
+        enqueue_job_unlocked(job_id, front=True)
+        return "ok"
 
 
 def cancel_all_jobs() -> list[dict]:
@@ -378,7 +469,10 @@ def get_history_with_status() -> list[dict]:
 
 def clear_history(section: str) -> list[dict]:
     with history_lock:
-        history_entries[:] = [e for e in history_entries if e.get("status") != section]
+        if section == "all":
+            history_entries.clear()
+        else:
+            history_entries[:] = [e for e in history_entries if e.get("status") != section]
         _save_history_unlocked()
     return get_history_with_status()
 
@@ -441,6 +535,8 @@ def run_download(job_id: str) -> None:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "concurrent_fragment_downloads": 4,
+        "http_chunk_size": 1048576,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
     }
@@ -482,7 +578,28 @@ def run_download(job_id: str) -> None:
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            if hasattr(ydl, "process_ie_result"):
+                cached = cached_info.get(job_id)
+                info = None
+                if cached and (time.monotonic() - cached[0]) < CACHE_TTL_SECONDS:
+                    try:
+                        info = ydl.process_ie_result(copy.deepcopy(cached[1]), download=True)
+                    except (DownloadPaused, DownloadCancelled):
+                        raise
+                    except Exception:
+                        cached_info.pop(job_id, None)
+                        info = None
+                if info is None:
+                    raw_info = ydl.extract_info(url, download=False)
+                    if raw_info:
+                        cached_info[job_id] = (time.monotonic(), copy.deepcopy(raw_info))
+                    if is_cancelled(job_id):
+                        raise DownloadCancelled()
+                    if is_paused(job_id):
+                        raise DownloadPaused()
+                    info = ydl.process_ie_result(raw_info, download=True)
+            else:
+                info = ydl.extract_info(url, download=True)
             if not final_path and info:
                 fp = (info.get("requested_downloads") or [{}])[0].get("filepath")
                 if fp:
@@ -492,37 +609,67 @@ def run_download(job_id: str) -> None:
         if expected.exists():
             saved_name = expected.name
         saved_rel = (rel_dir / saved_name).as_posix()
+        cached_info.pop(job_id, None)
         record_completion("done", filename=saved_rel)
     except DownloadPaused:
-        update_job(job_id, status="paused", speed="", eta="")
+        with jobs_lock:
+            if job_id in auto_resume_ids and job_id not in cancelled_ids:
+                auto_resume_ids.discard(job_id)
+                paused_ids.discard(job_id)
+                for j in jobs:
+                    if j["id"] == job_id:
+                        j["status"] = "queued"
+                        j["speed"] = ""
+                        j["eta"] = ""
+                        break
+                # Insert right after the promoted front item so it resumes next.
+                while job_id in work_queue:
+                    work_queue.remove(job_id)
+                if len(work_queue) >= 1:
+                    work_queue.insert(1, job_id)
+                else:
+                    work_queue.append(job_id)
+                work_cond.notify()
+            else:
+                for j in jobs:
+                    if j["id"] == job_id:
+                        j["status"] = "paused"
+                        j["speed"] = ""
+                        j["eta"] = ""
+                        break
     except DownloadCancelled:
+        cached_info.pop(job_id, None)
         update_job(job_id, status="cancelled", speed="", eta="")
         cleanup_partial_files(dest_dir, stem)
         schedule_job_removal(job_id)
     except Exception as exc:
         if is_cancelled(job_id):
+            cached_info.pop(job_id, None)
             update_job(job_id, status="cancelled", speed="", eta="")
             cleanup_partial_files(dest_dir, stem)
             schedule_job_removal(job_id)
         elif is_paused(job_id):
             update_job(job_id, status="paused", speed="", eta="")
         else:
+            cached_info.pop(job_id, None)
             record_completion("error", error=strip_ansi(str(exc)))
     finally:
         with jobs_lock:
             cancelled_ids.discard(job_id)
             paused_ids.discard(job_id)
+            auto_resume_ids.discard(job_id)
 
 
 def worker_loop() -> None:
     while True:
-        job_id = work_queue.get()
+        with work_cond:
+            while not work_queue:
+                work_cond.wait()
+            job_id = work_queue.popleft()
         try:
             run_download(job_id)
         except Exception:
             pass
-        finally:
-            work_queue.task_done()
 
 
 def list_downloads() -> list[dict]:
@@ -650,7 +797,7 @@ class ClipBoxHandler(BaseHTTPRequestHandler):
                 }
                 with jobs_lock:
                     jobs.append(job)
-                work_queue.put(job["id"])
+                    enqueue_job_unlocked(job["id"])
                 added.append(job)
             if not added:
                 self.send_json({"error": "No valid URLs to queue."}, 400)
@@ -696,9 +843,27 @@ class ClipBoxHandler(BaseHTTPRequestHandler):
             with jobs_lock:
                 self.send_json({"ok": True, "jobs": list(jobs)})
 
+        elif parsed.path == "/api/queue/pause-all":
+            self.send_json({"jobs": pause_all_jobs()})
+
+        elif parsed.path == "/api/queue/resume-all":
+            self.send_json({"jobs": resume_all_jobs()})
+
+        elif parsed.path == "/api/queue/prioritize":
+            job_id = str(body.get("id") or "").strip()
+            result = prioritize_job(job_id)
+            if result == "missing":
+                self.send_json({"error": "Job not found."}, 404)
+                return
+            if result == "invalid":
+                self.send_json({"error": "Cannot prioritize job in its current state."}, 409)
+                return
+            with jobs_lock:
+                self.send_json({"ok": True, "jobs": list(jobs)})
+
         elif parsed.path == "/api/history/clear":
-            section = str(body.get("section") or "")
-            if section not in {"done", "error"}:
+            section = str(body.get("section") or "all")
+            if section not in {"all", "done", "error"}:
                 self.send_json({"error": "Invalid history section."}, 400)
                 return
             self.send_json({"entries": clear_history(section)})

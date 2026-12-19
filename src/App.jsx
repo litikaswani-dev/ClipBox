@@ -25,6 +25,7 @@ import {
   Trash2,
   User,
   X,
+  Zap,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -173,7 +174,7 @@ export default function App() {
 
   useEffect(() => {
     if (!hasActiveJobs) return undefined;
-    const id = setInterval(refreshQueue, 600);
+    const id = setInterval(refreshQueue, 250);
     return () => clearInterval(id);
   }, [hasActiveJobs]);
 
@@ -347,6 +348,25 @@ export default function App() {
     if (res.ok) setJobs((await res.json()).jobs || []);
   }
 
+  async function handlePauseAll() {
+    const res = await fetch('/api/queue/pause-all', { method: 'POST' });
+    if (res.ok) setJobs((await res.json()).jobs || []);
+  }
+
+  async function handleResumeAll() {
+    const res = await fetch('/api/queue/resume-all', { method: 'POST' });
+    if (res.ok) setJobs((await res.json()).jobs || []);
+  }
+
+  async function handlePrioritizeJob(id) {
+    const res = await fetch('/api/queue/prioritize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) setJobs((await res.json()).jobs || []);
+  }
+
   async function handleLocateFile(name) {
     await fetch('/api/locate', {
       method: 'POST',
@@ -355,9 +375,12 @@ export default function App() {
     });
   }
 
-  async function handleClearHistory(section) {
-    const label = section === 'done' ? 'completed' : 'failed';
-    if (!window.confirm(`Clear all ${label} history entries?`)) return;
+  async function handleClearHistory(section = 'all') {
+    const msg =
+      section === 'all'
+        ? 'Clear all download history?'
+        : `Clear all ${section === 'done' ? 'completed' : 'failed'} history entries?`;
+    if (!window.confirm(msg)) return;
     const res = await fetch('/api/history/clear', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -704,8 +727,8 @@ export default function App() {
                 </Select>
 
                 <Button type="button" onClick={handleAddToQueue} className="px-5 sm:ml-auto">
-                  <Plus className="h-4 w-4" />
-                  {info.is_playlist ? `Add ${selectedIds.length} to Queue` : 'Add to Queue'}
+                  <Download className="h-4 w-4" />
+                  {info.is_playlist ? `Download ${selectedIds.length}` : 'Download'}
                 </Button>
               </div>
 
@@ -749,6 +772,19 @@ export default function App() {
                 </TabsList>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {activeTab === 'queue' &&
+                    jobs.some((j) => j.status === 'queued' || j.status === 'downloading') && (
+                      <Button variant="outline" onClick={handlePauseAll}>
+                        <Pause className="h-4 w-4" />
+                        Pause All
+                      </Button>
+                    )}
+                  {activeTab === 'queue' && jobs.some((j) => j.status === 'paused') && (
+                    <Button variant="outline" onClick={handleResumeAll}>
+                      <Play className="h-4 w-4" />
+                      Resume All
+                    </Button>
+                  )}
                   {activeTab === 'queue' &&
                     jobs.filter((j) => ['queued', 'downloading', 'paused'].includes(j.status)).length >= 2 && (
                       <Button variant="destructive" onClick={handleCancelAll}>
@@ -851,6 +887,18 @@ export default function App() {
                                   </button>
                                 ) : job.status !== 'cancelled' && (
                                   <div className="flex items-center gap-1.5">
+                                    {(job.status === 'queued' || job.status === 'paused') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handlePrioritizeJob(job.id)}
+                                        aria-label="Download now"
+                                        title="Download now"
+                                        className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-primary/40 bg-primary/10 px-2 text-[11px] font-medium text-primary transition-colors hover:bg-primary hover:text-primary-foreground cursor-pointer"
+                                      >
+                                        <Zap className="h-3 w-3" />
+                                        <span className="hidden sm:inline">Now</span>
+                                      </button>
+                                    )}
                                     {job.status === 'paused' ? (
                                       <button
                                         type="button"
